@@ -4259,6 +4259,9 @@ emit_wpos_adjustment( struct st_translate *t,
       ureg_MOV( ureg, wpos_temp, wpos_input );
    }
 
+   /* RSXGL: no y flip here. The RSX is told the origin and height of the window (NV30_3D_COORD_CONVENTIONS), and the
+    * state constant Mesa would multiply by is never filled in: gl_FragCoord.y was always 0 */
+#if 0
    /* Now the conditional y flip: STATE_FB_WPOS_Y_TRANSFORM.xy/zw will be
     * inversion/identity, or the other way around if we're drawing to an FBO.
     */
@@ -4279,6 +4282,8 @@ emit_wpos_adjustment( struct st_translate *t,
                 ureg_scalar(wpostrans, 2),
                 ureg_scalar(wpostrans, 3));
    }
+
+#endif
 
    /* Use wpos_temp as position input from here on:
     */

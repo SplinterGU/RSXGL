@@ -4,6 +4,7 @@
 //
 // state.cc - GL functions mostly covered by section 4.1 of the OpenGL 3.1 spec.
 
+#include <algorithm>
 #include "state.h"
 
 #include "rsxgl_context.h"
@@ -241,27 +242,44 @@ rsxgl_state_validate(rsxgl_context_t * ctx)
   state_t * s = &ctx -> state;
 
   uint32_t * buffer = 0;
+
+  // GL counts rows from the bottom. The window buffers are stored top row first, so drawing there is
+  // mirrored; textures and renderbuffers keep row 0 first and are not.
+  const framebuffer_t & draw = ctx -> framebuffer_binding[RSXGL_DRAW_FRAMEBUFFER];
+  const bool mirrored = draw.is_default;
+  const int surface_height = draw.size[1];
+  if(s -> invalid.parts.draw_framebuffer) {
+    s -> invalid.parts.viewport = 1;
+    s -> invalid.parts.scissor = 1;
+    s -> invalid.parts.polygon_cull = 1;
+  }
   
   // viewport & depth range:
   if(s -> invalid.parts.viewport || s -> invalid.parts.depth_range) {
     _ieee32_t scale[4] = {
       s -> viewport.width * 0.5f,
-      s -> viewport.height * -0.5f,
+      s -> viewport.height * (mirrored ? -0.5f : 0.5f),
       (s -> viewport.depthRange[1] - s -> viewport.depthRange[0]) * 0.5f,
       0.0f
     };
+    const int viewport_top = mirrored ? std::max(0,surface_height - (int)s -> viewport.y - (int)s -> viewport.height) : (int)s -> viewport.y;
     _ieee32_t offset[4] = {
       s -> viewport.x + (s -> viewport.width * 0.5f),
-      s -> viewport.y + (s -> viewport.height * 0.5f),
+      (mirrored ? surface_height - (int)s -> viewport.y - (int)s -> viewport.height : (int)s -> viewport.y) + (s -> viewport.height * 0.5f),
       (s -> viewport.depthRange[1] + s -> viewport.depthRange[0]) * 0.5f,
       0.0f
     };
 
-    buffer = gcm_reserve(context,17);
+    buffer = gcm_reserve(context,19);
+
+    // gl_FragCoord: the origin and the height the fragment programs count rows with
+    gcm_emit_method(&buffer,NV30_3D_COORD_CONVENTIONS,1);
+    gcm_emit(&buffer,((uint32_t)surface_height & NV30_3D_COORD_CONVENTIONS_HEIGHT__MASK) |
+             (mirrored ? NV30_3D_COORD_CONVENTIONS_ORIGIN_INVERTED : NV30_3D_COORD_CONVENTIONS_ORIGIN_NORMAL));
 
     gcm_emit_method(&buffer,NV30_3D_VIEWPORT_HORIZ,2);
     gcm_emit(&buffer,((uint32_t)s -> viewport.width << 16) | ((uint32_t)s -> viewport.x));
-    gcm_emit(&buffer,((uint32_t)s -> viewport.height << 16) | ((uint32_t)s -> viewport.y));
+    gcm_emit(&buffer,((uint32_t)s -> viewport.height << 16) | ((uint32_t)viewport_top));
 
     gcm_emit_method(&buffer,NV30_3D_DEPTH_RANGE_NEAR,2);
     gcm_emit(&buffer,_ieee32_t(s -> viewport.depthRange[0]).u);
@@ -286,7 +304,7 @@ rsxgl_state_validate(rsxgl_context_t * ctx)
   // scissor:
   if(s -> invalid.parts.scissor) {
     if(s -> enable.scissor) {
-      rsxgl_emit_scissor(context,s -> scissor.x,s -> scissor.y,s -> scissor.width,s -> scissor.height);
+      rsxgl_emit_scissor(context,s -> scissor.x,mirrored ? std::max(0,surface_height - (int)s -> scissor.y - (int)s -> scissor.height) : (int)s -> scissor.y,s -> scissor.width,s -> scissor.height);
     }
     else {
       rsxgl_emit_scissor(context,0,0,4096,4096);
@@ -460,7 +478,7 @@ rsxgl_state_validate(rsxgl_context_t * ctx)
     buffer = gcm_reserve(context,2);
       
     gcm_emit_method_at(buffer,0,NV30_3D_FRONT_FACE,1);
-    gcm_emit_at(buffer,1,s -> polygon.frontFace == RSXGL_FACE_CW ? NV30_3D_FRONT_FACE_CW : NV30_3D_FRONT_FACE_CCW);
+    gcm_emit_at(buffer,1,(s -> polygon.frontFace == RSXGL_FACE_CW) == mirrored ? NV30_3D_FRONT_FACE_CW : NV30_3D_FRONT_FACE_CCW);
     
     gcm_finish_commands(context,&buffer);
   }

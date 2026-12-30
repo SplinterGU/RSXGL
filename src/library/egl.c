@@ -94,6 +94,20 @@ static struct rsxegl_display_t {
   
 } rsxegl_display;
 
+extern int usleep(unsigned long microseconds);
+
+// videoConfigure returns before the mode change is over: on a console the state goes through 2 and 1 before 0 (ready).
+// RPCS3 is always ready. Waits up to 5 seconds; returns 0 when ready.
+static int
+rsxegl_wait_video(videoState * state)
+{
+  for(int i = 0;i < 500;++i) {
+    if(videoGetState(0, 0, state) == 0 && state -> state == 0) return 0;
+    usleep(10000);
+  }
+  return -1;
+}
+
 EGLAPI EGLDisplay EGLAPIENTRY
 eglGetDisplay(EGLNativeDisplayType display_id)
 {
@@ -103,11 +117,7 @@ eglGetDisplay(EGLNativeDisplayType display_id)
   }
   
   // Get the video state:
-  if(videoGetState(0, 0, &rsxegl_display.state) != 0) {
-    RSXEGL_ERROR(EGL_BAD_ALLOC,EGL_NO_DISPLAY);
-  }
-  
-  if(rsxegl_display.state.state != 0) {
+  if(rsxegl_wait_video(&rsxegl_display.state) != 0) {
     RSXEGL_ERROR(EGL_BAD_ALLOC,EGL_NO_DISPLAY);
   }
   
@@ -561,7 +571,9 @@ eglCreateWindowSurface(EGLDisplay _dpy,EGLConfig _config,EGLNativeWindowType win
     RSXEGL_ERROR(EGL_BAD_ALLOC,EGL_NO_SURFACE);
   }
   
-  if(videoGetState(0, 0, &(dpy -> state))) {
+  // the display buffers and the first flip need the video to be ready; the change may take a moment to show in the state
+  usleep(10000);
+  if(rsxegl_wait_video(&(dpy -> state))) {
     RSXEGL_ERROR(EGL_BAD_ALLOC,EGL_NO_SURFACE);
   }
 
@@ -962,12 +974,15 @@ EGLAPI EGLBoolean eglSwapBuffers(EGLDisplay dpy,EGLSurface _surface)
 
   if(surface -> double_buffered == EGL_BACK_BUFFER) {
     assert(rsx_gcm_context != 0);
+    // without this the status stays "flipped" and the wait below returns at once: the CPU ran ahead of the screen
+    gcmResetFlipStatus();
     int r = gcmSetFlip(rsx_gcm_context, surface -> buffer);
     assert(r == 0);
 
     // flush the command buffer:
     rsx_flush(rsx_gcm_context);
     gcmSetWaitFlip(rsx_gcm_context); // Prevent the RSX from continuing until the flip has finished.
+    rsx_flush(rsx_gcm_context);
     surface -> buffer = !surface -> buffer;
     (*current_rsxgl_ctx -> callback)(current_rsxgl_ctx,RSXEGL_POST_CPU_SWAP);
 

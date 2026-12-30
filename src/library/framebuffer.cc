@@ -13,6 +13,8 @@
 #include "error.h"
 
 #include <rsx/gcm_sys.h>
+#include <rsx/commands.h>
+#include <unistd.h>
 #include "nv40.h"
 #include "gl_fifo.h"
 #include "cxxutil.h"
@@ -455,7 +457,8 @@ rsxgl_framebuffer_renderbuffer(rsxgl_context_t * ctx,const framebuffer_t::name_t
   // Attach the renderbuffer to it:
   if(renderbuffer_name != 0) {
     framebuffer.attachment_types.set(rsx_attachment,RSXGL_ATTACHMENT_TYPE_RENDERBUFFER);
-    framebuffer.attachments[rsx_attachment] = renderbuffer_t::gl_object_type::ref(renderbuffer_name);
+    renderbuffer_t::gl_object_type::ref(renderbuffer_name);   // returns the reference count, not the name
+    framebuffer.attachments[rsx_attachment] = renderbuffer_name;
   }
 
   rsxgl_framebuffer_invalidate(ctx,framebuffer_name,framebuffer);
@@ -490,7 +493,8 @@ rsxgl_framebuffer_texture(rsxgl_context_t * ctx,const framebuffer_t::name_type f
 
   if(texture_name != 0) {
     framebuffer.attachment_types.set(rsx_attachment,RSXGL_ATTACHMENT_TYPE_TEXTURE);
-    framebuffer.attachments[rsx_attachment] = texture_t::gl_object_type::ref(texture_name);
+    texture_t::gl_object_type::ref(texture_name);   // returns the reference count, not the name
+    framebuffer.attachments[rsx_attachment] = texture_name;
     framebuffer.attachment_layers[rsx_attachment] = layer;
     framebuffer.attachment_levels[rsx_attachment] = level;
   }
@@ -1167,7 +1171,12 @@ rsxgl_framebuffer_validate_complete(rsxgl_context_t * ctx,framebuffer_t & frameb
 	  if(complete) {
 	    w = std::min(w,renderbuffer.size[0]);
 	    h = std::min(h,renderbuffer.size[1]);
-	    complete_write_mask.all |= mask.all;
+	    // only the colour: write_masks[0] also holds the depth and stencil flags, and with them glClear cleared a depth
+	    // buffer that is not attached (offset 0, pitch 64): a real RSX hangs there
+	    write_mask_t color_mask = mask;
+	    color_mask.parts.depth = false;
+	    color_mask.parts.stencil = false;
+	    complete_write_mask.all |= color_mask.all;
 	  }
 	}
 	else if(type == RSXGL_ATTACHMENT_TYPE_TEXTURE) {
@@ -1196,7 +1205,12 @@ rsxgl_framebuffer_validate_complete(rsxgl_context_t * ctx,framebuffer_t & frameb
 	  if(complete) {
 	    w = std::min(w,texture.size[0]);
 	    h = std::min(h,texture.size[1]);
-	    complete_write_mask.all |= mask.all;
+	    // only the colour: write_masks[0] also holds the depth and stencil flags, and with them glClear cleared a depth
+	    // buffer that is not attached (offset 0, pitch 64): a real RSX hangs there
+	    write_mask_t color_mask = mask;
+	    color_mask.parts.depth = false;
+	    color_mask.parts.stencil = false;
+	    complete_write_mask.all |= color_mask.all;
 	  }
 	}
       }
@@ -1240,7 +1254,8 @@ rsxgl_framebuffer_validate_complete(rsxgl_context_t * ctx,framebuffer_t & frameb
 	  }
 	}
 
-	if(complete) {
+	// without a depth attachment there is nowhere to write: a depth clear would go to whatever the surface points at
+	if(complete && depth_pformat != PIPE_FORMAT_NONE) {
 	  complete_write_mask.parts.depth |= framebuffer.write_masks[0].parts.depth;
 	  complete_write_mask.parts.stencil |= framebuffer.write_masks[0].parts.stencil;
 	}
@@ -1293,6 +1308,8 @@ glCheckFramebufferStatus (GLenum target)
   }
 }
 
+GLAPI void APIENTRY glFinish (void);
+
 GLAPI void APIENTRY
 glReadPixels (GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, GLvoid *pixels)
 {
@@ -1334,8 +1351,47 @@ glReadPixels (GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GL
       RSXGL_ERROR_(GL_INVALID_OPERATION);
     }
   }
-  else {
+  else if(type == GL_UNSIGNED_BYTE && (format == GL_RGBA || format == GL_BGRA || format == GL_RGB)) {
+    // Read the color buffer: its memory is mapped, so wait for the RSX and convert from there.
+    // Reading video memory from the PPU is slow.
+    // last_timestamp, not next_timestamp: reading does not post one. With next_timestamp the attached texture waited for
+    // a mark the RSX had not been sent, and writing to it before any other draw (glTexSubImage2D) never returned.
+    rsxgl_framebuffer_validate(ctx,framebuffer,ctx -> last_timestamp);
+    if(!framebuffer.complete || framebuffer.read_address == 0 || width <= 0 || height <= 0) {
+      RSXGL_NOERROR_();
+    }
+    // glFinish only waits for the commands to be fetched: also wait for the pixels to be written
+    static uint32_t drawn = 0;
+    volatile uint32_t * label = (volatile uint32_t *)gcmGetLabelAddress(255);
+    ++drawn;
+    rsxSetWriteBackendLabel(ctx -> gcm_context(),255,drawn);
+    glFinish();
+    for(int wait = 0;*label != drawn && wait < 10000;++wait) usleep(100);
+
+    const GLsizei out_bpp = (format == GL_RGB) ? 3 : 4;
+    const GLsizei out_pitch = (width * out_bpp + 3) & ~3;   // default GL_PACK_ALIGNMENT
+    uint8_t row[4 * 4096];
+    for(GLsizei j = 0;j < height && width <= 4096;++j) {
+      // the window buffers are stored top row first; textures and renderbuffers as GL counts them
+      const GLint line = framebuffer.is_default ? (GLint)framebuffer.size[1] - 1 - (y + j) : y + j;
+      // volatile: one 32 bit load per pixel. Without it GCC reads the video memory with 16 byte vector loads (lvx), and a real
+      // PS3 stopped here (RPCS3 does not)
+      const volatile uint32_t * src = (const volatile uint32_t *)((const uint8_t *)framebuffer.read_address + (size_t)line * framebuffer.read_surface.pitch) + x;
+      for(GLsizei i = 0;i < width;++i) {
+	const uint32_t argb = src[i];
+	row[i*4] = argb >> 16;  row[i*4+1] = argb >> 8;  row[i*4+2] = argb;  row[i*4+3] = argb >> 24;
+      }
+      uint8_t * out = (uint8_t *)pixels + (size_t)j * out_pitch;
+      for(GLsizei i = 0;i < width;++i,out += out_bpp) {
+	const uint8_t * in = row + i * 4;
+	out[0] = (format == GL_BGRA) ? in[2] : in[0];
+	out[1] = in[1];
+	out[2] = (format == GL_BGRA) ? in[0] : in[2];
+	if(out_bpp == 4) out[3] = in[3];
+      }
+    }
   }
+  RSXGL_NOERROR_();
 }
 
 void
@@ -1457,7 +1513,7 @@ rsxgl_framebuffer_validate(rsxgl_context_t * ctx,framebuffer_t & framebuffer,uin
 	  }
 
 	  const write_mask_t mask = framebuffer.write_masks[0];
-	  depth_mask = mask.parts.depth ? 1 : 0;
+	  depth_mask = (mask.parts.depth && framebuffer.depth_pformat != PIPE_FORMAT_NONE) ? 1 : 0;
 	}
 
 	// Read buffer:

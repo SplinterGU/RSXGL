@@ -87,6 +87,76 @@ sampler_t::sampler_t()
   maxLod = 12.0f;
 }
 
+// PS3: the RSX reads and renders 32 bit color as 0xAARRGGBB words (big endian). All the color textures
+// are kept that way (sampled as B8G8R8A8, no swizzle), so that uploads and rendering agree. Mesa's
+// converters think in little endian byte order, so these copies are done here.
+static inline bool
+rsxgl_is_argb_texture(enum pipe_format format)
+{
+  return format == PIPE_FORMAT_B8G8R8A8_UNORM || format == PIPE_FORMAT_B8G8R8X8_UNORM;
+}
+
+static inline pipe_format
+rsxgl_argb_texture_format(pipe_format format)
+{
+  switch(format) {
+  case PIPE_FORMAT_R8G8B8A8_UNORM:
+  case PIPE_FORMAT_A8R8G8B8_UNORM:
+  case PIPE_FORMAT_A8B8G8R8_UNORM:
+    return PIPE_FORMAT_B8G8R8A8_UNORM;
+  case PIPE_FORMAT_R8G8B8X8_UNORM:
+  case PIPE_FORMAT_X8R8G8B8_UNORM:
+  case PIPE_FORMAT_X8B8G8R8_UNORM:
+    return PIPE_FORMAT_B8G8R8X8_UNORM;
+  default:
+    return format;
+  }
+}
+
+// From the application's memory (bytes in the order the format names) to a texture
+static void
+rsxgl_unpack(enum pipe_format dst_format,void * dst,unsigned dst_stride,unsigned dst_x,unsigned dst_y,
+	     enum pipe_format src_format,const void * src,unsigned src_stride,unsigned src_x,unsigned src_y,
+	     unsigned width,unsigned height)
+{
+  int r, g, b, a, size;
+  switch(src_format) {
+  case PIPE_FORMAT_R8G8B8A8_UNORM: r = 0; g = 1; b = 2; a = 3; size = 4; break;
+  case PIPE_FORMAT_B8G8R8A8_UNORM: r = 2; g = 1; b = 0; a = 3; size = 4; break;
+  case PIPE_FORMAT_A8R8G8B8_UNORM: r = 1; g = 2; b = 3; a = 0; size = 4; break;
+  case PIPE_FORMAT_R8G8B8X8_UNORM: r = 0; g = 1; b = 2; a = -1; size = 4; break;
+  case PIPE_FORMAT_R8G8B8_UNORM:   r = 0; g = 1; b = 2; a = -1; size = 3; break;
+  default: size = 0; r = g = b = a = 0; break;
+  }
+  if(!rsxgl_is_argb_texture(dst_format) || size == 0) {
+    util_format_translate(dst_format,dst,dst_stride,dst_x,dst_y,src_format,src,src_stride,src_x,src_y,width,height);
+    return;
+  }
+  for(unsigned j = 0;j < height;++j) {
+    const uint8_t * in = (const uint8_t *)src + (size_t)(src_y + j) * src_stride + src_x * size;
+    uint32_t * out = (uint32_t *)((uint8_t *)dst + (size_t)(dst_y + j) * dst_stride) + dst_x;
+    for(unsigned i = 0;i < width;++i,in += size) {
+      out[i] = ((uint32_t)(a < 0 ? 255 : in[a]) << 24) | ((uint32_t)in[r] << 16) | ((uint32_t)in[g] << 8) | in[b];
+    }
+  }
+}
+
+// Between images the RSX already sees: ARGB words are copied as they are
+static void
+rsxgl_translate(enum pipe_format dst_format,void * dst,unsigned dst_stride,unsigned dst_x,unsigned dst_y,
+		enum pipe_format src_format,const void * src,unsigned src_stride,unsigned src_x,unsigned src_y,
+		unsigned width,unsigned height)
+{
+  if(rsxgl_is_argb_texture(dst_format) && (rsxgl_is_argb_texture(src_format) || src_format == PIPE_FORMAT_R8G8B8A8_UNORM)) {
+    for(unsigned j = 0;j < height;++j) {
+      memcpy((uint8_t *)dst + (size_t)(dst_y + j) * dst_stride + dst_x * 4,
+	     (const uint8_t *)src + (size_t)(src_y + j) * src_stride + src_x * 4,width * 4);
+    }
+    return;
+  }
+  util_format_translate(dst_format,dst,dst_stride,dst_x,dst_y,src_format,src,src_stride,src_x,src_y,width,height);
+}
+
 GLAPI void APIENTRY
 glGenSamplers (GLsizei count, GLuint *samplers)
 {
@@ -769,9 +839,9 @@ rsxgl_util_format_translate_dma(rsxgl_context_t * ctx,
   const struct util_format_description *dst_format_desc = util_format_description(dst_format);
   const struct util_format_description *src_format_desc = util_format_description(src_format);
 
-  util_format_translate(dst_format,dstaddress,dst_stride,dst_x,dst_y,
-			src_format,srcaddress,src_stride,src_x,src_y,
-			width,height);
+  rsxgl_translate(dst_format,dstaddress,dst_stride,dst_x,dst_y,
+		  src_format,srcaddress,src_stride,src_x,src_y,
+		  width,height);
 
 #if 0
   const uint8_t * pdstaddress = (const uint8_t *)dstaddress;
@@ -1489,14 +1559,14 @@ rsxgl_tex_storage(rsxgl_context_t * ctx,texture_t & texture,uint8_t dims,bool cu
 
   ctx -> invalid_textures |= texture.binding_bitfield;
 
-  const pipe_format pformat = rsxgl_choose_format(ctx -> screen(),
+  const pipe_format pformat = rsxgl_argb_texture_format(rsxgl_choose_format(ctx -> screen(),
 						  glinternalformat,GL_NONE,GL_NONE,
 						  (dims == 1) ? PIPE_TEXTURE_1D :
 						  (dims == 2) ? (cube ? PIPE_TEXTURE_CUBE : (rect ? PIPE_TEXTURE_RECT : PIPE_TEXTURE_2D)) :
 						  (dims == 3) ? PIPE_TEXTURE_2D :
 						  PIPE_MAX_TEXTURE_TYPES,
 						  1,
-						  PIPE_BIND_SAMPLER_VIEW);
+						  PIPE_BIND_SAMPLER_VIEW));
 
   if(pformat == PIPE_FORMAT_NONE) {
     texture.complete = 0;
@@ -1549,14 +1619,14 @@ rsxgl_tex_image_format(rsxgl_context_t * ctx,texture_t & texture,uint8_t dims,bo
 
   const pipe_format pdstformat = (texture.levels[0].pformat != PIPE_FORMAT_NONE) ?
     texture.levels[0].pformat :
-    rsxgl_choose_format(ctx -> screen(),
+    rsxgl_argb_texture_format(rsxgl_choose_format(ctx -> screen(),
 			glinternalformat,GL_NONE,GL_NONE,
 			(dims == 1) ? PIPE_TEXTURE_1D :
 			(dims == 2) ? (cube ? PIPE_TEXTURE_CUBE : (rect ? PIPE_TEXTURE_RECT : PIPE_TEXTURE_2D)) :
 			(dims == 3) ? PIPE_TEXTURE_2D :
 			PIPE_MAX_TEXTURE_TYPES,
 			1,
-			PIPE_BIND_SAMPLER_VIEW);
+			PIPE_BIND_SAMPLER_VIEW));
 
   if(pdstformat == PIPE_FORMAT_NONE) {
     RSXGL_ERROR(GL_INVALID_VALUE,false);
@@ -1722,17 +1792,16 @@ rsxgl_tex_image(rsxgl_context_t * ctx,texture_t & texture,uint8_t dims,bool cube
 	const buffer_t & srcbuffer = ctx -> buffer_binding[RSXGL_PIXEL_UNPACK_BUFFER];
 	const memory_t & srcmem = srcbuffer.memory + rsxgl_pointer_to_offset(data);
 
-	rsxgl_util_format_translate_dma(ctx,
-					level.pformat,
-					memory_ptr,level.memory,level.pitch,0,0,
-					psrcformat,
-					rsxgl_arena_address(memory_arena_t::storage().at(srcbuffer.arena),srcmem),srcmem,srcpitch,0,0,
+	rsxgl_unpack(level.pformat,
+		     memory_ptr,level.pitch,0,0,
+		     psrcformat,
+		     rsxgl_arena_address(memory_arena_t::storage().at(srcbuffer.arena),srcmem),srcpitch,0,0,
 					width,height);
       }
       else if(data != 0) {
         data = (const uint8_t *)data + srcoffset;
-	util_format_translate(level.pformat,memory_ptr,level.pitch,0,0,
-			      psrcformat,data,srcpitch,0,0,width,height);
+	rsxgl_unpack(level.pformat,memory_ptr,level.pitch,0,0,
+		     psrcformat,data,srcpitch,0,0,width,height);
       }
     }
 
@@ -1769,18 +1838,17 @@ rsxgl_tex_subimage(rsxgl_context_t * ctx,texture_t & texture,GLint _level,GLint 
       const buffer_t & srcbuffer = ctx -> buffer_binding[RSXGL_PIXEL_UNPACK_BUFFER];
       const memory_t & srcmem = srcbuffer.memory + rsxgl_pointer_to_offset(data);
 
-      rsxgl_util_format_translate_dma(ctx,
-				      pdstformat,
-				      dstaddress,dstmem,dstpitch,x,y,
-				      psrcformat,
-				      rsxgl_arena_address(memory_arena_t::storage().at(srcbuffer.arena),srcmem),srcmem,srcpitch,0,0,
+      rsxgl_unpack(pdstformat,
+		     dstaddress,dstpitch,x,y,
+		     psrcformat,
+		     rsxgl_arena_address(memory_arena_t::storage().at(srcbuffer.arena),srcmem),srcpitch,0,0,
 				      width,height);
     }
     else if(data) {
       rsxgl_assert(dstaddress != 0);
       data = (const uint8_t *)data + srcoffset;
-      util_format_translate(pdstformat,dstaddress,dstpitch,x,y,
-			    psrcformat,data,srcpitch,0,0,width,height);
+      rsxgl_unpack(pdstformat,dstaddress,dstpitch,x,y,
+		   psrcformat,data,srcpitch,0,0,width,height);
     }
 
     RSXGL_NOERROR_();

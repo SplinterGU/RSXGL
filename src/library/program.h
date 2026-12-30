@@ -124,12 +124,12 @@ struct program_t {
     
     static std::pair< typename type::iterator, bool > find(const char * names,type & t,const char * key) {
       auto tmp = std::equal_range(t.begin(),t.end(),key,lt(names));
-      return std::make_pair(tmp.first,tmp.first != t.end());
+      return std::make_pair(tmp.first,tmp.first != tmp.second);   // end() is not "not found": the range is empty
     }
 
     static std::pair< typename type::const_iterator, bool > find(const char * names,const type & t,const char * key) {
       auto tmp = std::equal_range(t.begin(),t.end(),key,lt(names));
-      return std::make_pair(tmp.first,tmp.first != t.end());
+      return std::make_pair(tmp.first,tmp.first != tmp.second);   // end() is not "not found": the range is empty
     }
   };
 

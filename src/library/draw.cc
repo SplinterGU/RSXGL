@@ -204,9 +204,12 @@ void rsxgl_process_batch(gcmContextData * context,const uint32_t n,const Operati
 
   operations.begin(context,ninvoc,ninvocremainder,info.nbatchremainder);
 
-  operations.begin_group(1);
-  operations.n_batch(0,info.nbatchremainder);
-  operations.end_group(1);
+  // nothing left over (e.g. 85 quads = 510 indices = 2 batches of 255): a batch of 0 is encoded as 256 and shifts all the triangles after it
+  if(info.nbatchremainder > 0) {
+    operations.begin_group(1);
+    operations.n_batch(0,info.nbatchremainder);
+    operations.end_group(1);
+  }
 
   for(;ninvoc > 0;--ninvoc) {
     operations.begin_group(max_method_args);
