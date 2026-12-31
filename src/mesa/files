@@ -4068,3 +4068,15 @@ tests/glx/create_context_unittest.cpp
 tests/glx/fake_glx_screen.cpp
 tests/glx/fake_glx_screen.h
 tests/glx/mock_xdisplay.h
+src/gallium/auxiliary/indices/u_indices_gen.c
+src/gallium/auxiliary/indices/u_unfilled_gen.c
+src/gallium/auxiliary/util/u_format_srgb.c
+src/gallium/auxiliary/util/u_format_table.c
+src/gallium/auxiliary/util/u_half.c
+src/glsl/builtin_function.cpp
+src/mesa/main/api_exec_es1.c
+src/mesa/main/api_exec_es1_dispatch.h
+src/mesa/main/api_exec_es1_remap_helper.h
+src/mesa/main/api_exec_es2.c
+src/mesa/main/api_exec_es2_dispatch.h
+src/mesa/main/api_exec_es2_remap_helper.h
